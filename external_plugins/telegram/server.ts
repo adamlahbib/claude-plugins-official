@@ -62,8 +62,21 @@ try {
   const stale = parseInt(readFileSync(PID_FILE, 'utf8'), 10)
   if (stale > 1 && stale !== process.pid) {
     process.kill(stale, 0)
-    process.stderr.write(`telegram channel: replacing stale poller pid=${stale}\n`)
+    process.stderr.write(`telegram channel: evicting stale poller pid=${stale}\n`)
     process.kill(stale, 'SIGTERM')
+    // A wedged poller (spinning at 100% CPU on a conflicting long-poll) can't
+    // process SIGTERM — its event loop never idles to run the handler. Left
+    // alive it fights us over the token forever (409 Conflict), and the fight
+    // wedges us too: that is how stray 'bun server.ts' processes pile up. Two
+    // pollers must never run at once, so wait for it to die and escalate to
+    // SIGKILL if it won't. Safe to block synchronously — this is pre-poll
+    // startup, nothing else is running yet.
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      try { process.kill(stale, 0) } catch { break } // ESRCH: it's gone
+      Bun.sleepSync(100)
+    }
+    try { process.kill(stale, 0); process.kill(stale, 'SIGKILL') } catch {}
   }
 } catch {}
 writeFileSync(PID_FILE, String(process.pid))
@@ -85,6 +98,20 @@ const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 
 const bot = new Bot(TOKEN)
 let botUsername = ''
+
+// Consecutive polling-error counters for the loop at the bottom of the file.
+// `pollErrors` drives the retry backoff; `pollConflicts` (409s only) drives the
+// give-up. Both reset to 0 the moment an update is actually received, since
+// that proves we hold the single polling slot and the connection is healthy.
+// They must NOT reset in bot.start()'s onStart: grammy fires onStart after
+// getMe/deleteWebhook but BEFORE the first getUpdates, so a conflicting poller
+// reaches onStart on every retry. Resetting there collapsed the backoff to 0ms
+// (Math.min(1000 * 0, …)) — a hot retry loop pinning 100% CPU — and made the
+// `>= 8` give-up unreachable. Module-scoped so this middleware and the loop
+// share them.
+let pollErrors = 0
+let pollConflicts = 0
+bot.use((_ctx, next) => { pollErrors = 0; pollConflicts = 0; return next() })
 
 type PendingEntry = {
   senderId: string
@@ -997,11 +1024,14 @@ bot.catch(err => {
 // (MCP stdin keeps it running). Outbound tools kept working but the bot was
 // deaf to inbound messages until a full restart.
 void (async () => {
-  for (let attempt = 1; ; attempt++) {
+  // Backoff and give-up are keyed off the module-scope counters (reset on a
+  // real update, see bot.use above), NOT off a per-call attempt counter that
+  // onStart could clear — see the note at their declaration for why that
+  // collapsed the backoff and pinned the CPU.
+  for (;;) {
     try {
       await bot.start({
         onStart: info => {
-          attempt = 0
           botUsername = info.username
           process.stderr.write(`telegram channel: polling as @${info.username}\n`)
           void bot.api.setMyCommands(
@@ -1020,16 +1050,19 @@ void (async () => {
       // bot.stop() mid-setup rejects with grammy's "Aborted delay" — expected, not an error.
       if (err instanceof Error && err.message === 'Aborted delay') return
       const is409 = err instanceof GrammyError && err.error_code === 409
-      if (is409 && attempt >= 8) {
+      if (is409 && ++pollConflicts >= 8) {
         process.stderr.write(
-          `telegram channel: 409 Conflict persists after ${attempt} attempts — ` +
-          `another poller is holding the bot token (stray 'bun server.ts' process or a second session). Exiting.\n`,
+          `telegram channel: 409 Conflict persists after ${pollConflicts} attempts — ` +
+          `another poller is holding the bot token (stray 'bun server.ts' process or a second session). Giving up on inbound polling.\n`,
         )
         return
       }
-      const delay = Math.min(1000 * attempt, 15000)
+      // Backoff grows with consecutive errors and never collapses to 0, so a
+      // persistent conflict can't busy-spin. Reset to a short delay only once a
+      // real update confirms polling is healthy (bot.use above).
+      const delay = Math.min(1000 * ++pollErrors, 15000)
       const detail = is409
-        ? `409 Conflict${attempt === 1 ? ' — another instance is polling (zombie session, or a second Claude Code running?)' : ''}`
+        ? `409 Conflict${pollErrors === 1 ? ' — another instance is polling (zombie session, or a second Claude Code running?)' : ''}`
         : `polling error: ${err}`
       process.stderr.write(`telegram channel: ${detail}, retrying in ${delay / 1000}s\n`)
       await new Promise(r => setTimeout(r, delay))
